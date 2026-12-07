@@ -285,12 +285,24 @@ function stop(){
  if(!active)return;const a=active;active=null;clearInterval(a.clock);a.bus.gain.setTargetAtTime(0,ctx.currentTime,.023);setTimeout(()=>a.bus.disconnect(),160);
  for(const b of $('meter').children)b.classList.remove('on');$('play').textContent='Play';$('tempo').disabled=false;timeline();info();
 }
+function polish(buf){
+ const sr=buf.sampleRate,n=buf.length,L=Float32Array.from(buf.getChannelData(0)),R=Float32Array.from(buf.numberOfChannels>1?buf.getChannelData(1):buf.getChannelData(0));
+ const quiet=Math.pow(10,-50/20),ceil=Math.pow(10,-1/20);let first=-1,last=-1;
+ for(let i=0;i<n;i++)if(Math.abs(L[i])>quiet||Math.abs(R[i])>quiet){if(first<0)first=i;last=i;}
+ if(first<0)return [L,R,n];
+ const from=Math.max(0,first-Math.round(sr*.05)),to=Math.min(n,last+1+sr),len=to-from,l=L.subarray(from,to),r=R.subarray(from,to);
+ let peak=0,sum=0;for(let i=0;i<len;i++){peak=Math.max(peak,Math.abs(l[i]),Math.abs(r[i]));sum+=l[i]*l[i]+r[i]*r[i];}
+ const rms=Math.sqrt(sum/(2*len)),gp=ceil/peak,gr=Math.pow(10,-16/20)/Math.max(rms,1e-9),g=Math.max(gp,Math.min(gr,gp*3));
+ const knee=ceil*.78,soft=x=>{const a=Math.abs(x);if(a<=knee)return x;const y=knee+(ceil-knee)*Math.tanh((a-knee)/(ceil-knee));return x<0?-y:y;};
+ const fade=Math.min(len,Math.round(sr*.3));
+ for(let i=0;i<len;i++){const f=i>=len-fade?Math.pow(Math.cos((i-(len-fade))/fade*Math.PI/2),2):1;l[i]=soft(l[i]*g)*f;r[i]=soft(r[i]*g)*f;}
+ return [l,r,len];
+}
 function wav(buf){
- const len=buf.length,b=new ArrayBuffer(44+len*4),v=new DataView(b);
+ const [left,right,len]=polish(buf),b=new ArrayBuffer(44+len*4),v=new DataView(b);
  for(const [p,x] of [[0,'RIFF'],[8,'WAVE'],[12,'fmt '],[36,'data']])for(let i=0;i<x.length;i++)v.setUint8(p+i,x.charCodeAt(i));
  v.setUint32(4,b.byteLength-8,true);v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,2,true);
  v.setUint32(24,buf.sampleRate,true);v.setUint32(28,buf.sampleRate*4,true);v.setUint16(32,4,true);v.setUint16(34,16,true);v.setUint32(40,len*4,true);
- const left=buf.getChannelData(0),right=buf.getChannelData(1);
  for(let i=0;i<len;i++){v.setInt16(44+i*4,Math.round(bound(left[i],-1,1)*32767),true);v.setInt16(46+i*4,Math.round(bound(right[i],-1,1)*32767),true);}
  return new Blob([b],{type:'audio/wav'});
 }
