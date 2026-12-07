@@ -1,4 +1,5 @@
 'use strict';
+const EXPORT_COMP={threshold:-12,knee:12,ratio:6,attack:.004,release:.18};
 const $=id=>document.getElementById(id), KE='conductor-stage-v1', groups=['Plucked','Strings','Winds','Voices','Percussion'];
 const library={harp:['Harp','Plucked','arp'],piano:['Piano','Plucked','arp'],cello:['Low Strings','Strings','pad'],violin:['Violins','Strings','pad'],flute:['Flute','Winds','melody'],horn:['French Horn','Winds','hits'],choir:['Choir','Voices','pad'],glass:['Glass Bells','Percussion','spark'],heart:['Heartbeat Drums','Percussion','heart'],timp:['Timpani','Percussion','hits'],bass:['Sub Bass','Strings','bass']};
 const patterns={arp:'Arpeggio',pad:'Sustain',melody:'Melody',spark:'Sparse hits',hits:'Accents',heart:'Lub-dub',bass:'Bass pulse'};
@@ -184,11 +185,11 @@ function parse(input){
   return chords[q].map(n=>48+root+n);
  });
 }
-function master(c){const b=c.createGain(), k=c.createDynamicsCompressor();b.gain.value=.88;k.threshold.value=-12;k.knee.value=12;k.ratio.value=6;k.attack.value=.004;k.release.value=.18;b.connect(k).connect(c.destination);return b;}
+function master(c){const b=c.createGain();b.gain.value=.88;if(isOffline(c)){b.connect(c.destination);return b;}const k=c.createDynamicsCompressor();k.threshold.value=EXPORT_COMP.threshold;k.knee.value=EXPORT_COMP.knee;k.ratio.value=EXPORT_COMP.ratio;k.attack.value=EXPORT_COMP.attack;k.release.value=EXPORT_COMP.release;b.connect(k).connect(c.destination);return b;}
 const midi=n=>440*2**((n-69)/12);
 function wave(c,out,time,duration,frequency,amplitude,type='sine',attack=.015,detune=0){
  if(amplitude<.0002)return;
- const o=c.createOscillator(),g=c.createGain(),d=Math.max(.06,duration);
+ const o=osc(c),g=c.createGain(),d=Math.max(.06,duration);
  o.type=type;o.frequency.value=Math.max(24,frequency);o.detune.value=detune;
  g.gain.setValueAtTime(.0001,time);g.gain.exponentialRampToValueAtTime(Math.max(.0002,amplitude),time+Math.min(attack,d*.4));
  g.gain.exponentialRampToValueAtTime(.0001,time+d);o.connect(g).connect(out);o.start(time);o.stop(time+d+.01);
@@ -196,7 +197,7 @@ function wave(c,out,time,duration,frequency,amplitude,type='sine',attack=.015,de
 function drum(c,out,t,v,second=false,timp=false){
  const length=timp?.48:second?.37:.55, accents=second?.56:1;
  for(const [kind,f0,f1,a,len] of [['sine',timp?132:124,timp?67:36,.88,length],['triangle',159,timp?82:55,.29,length*.78],['sine',290,101,.13,.14]]){
-  const o=c.createOscillator(),g=c.createGain();o.type=kind;
+  const o=osc(c),g=c.createGain();o.type=kind;
   o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+.08);
   g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(Math.max(.0002,v*a*accents),t+.014);
   g.gain.exponentialRampToValueAtTime(.0001,t+len);o.connect(g).connect(out);o.start(t);o.stop(t+len+.008);
@@ -285,10 +286,45 @@ function stop(){
  if(!active)return;const a=active;active=null;clearInterval(a.clock);a.bus.gain.setTargetAtTime(0,ctx.currentTime,.023);setTimeout(()=>a.bus.disconnect(),160);
  for(const b of $('meter').children)b.classList.remove('on');$('play').textContent='Play';$('tempo').disabled=false;timeline();info();
 }
+// Export synthesis that stays clean in Safari. With Safari's fingerprinting protection on, every OscillatorNode
+// and DynamicsCompressorNode in an OfflineAudioContext adds random noise to the rendered samples, so exported
+// audio became static. For WAV export, oscillators are looped band-limited wavetables and compression runs in JS.
+const isOffline=c=>!!((window.OfflineAudioContext&&c instanceof window.OfflineAudioContext)||(window.webkitOfflineAudioContext&&c instanceof window.webkitOfflineAudioContext));
+const waveCache=new WeakMap();
+function waveTable(c,type,top){
+ const N=2048,H=type==='sine'?1:2**Math.floor(Math.log2(Math.max(1,Math.min(N/2,c.sampleRate/2/Math.max(top,20)))));
+ let m=waveCache.get(c);if(!m)waveCache.set(c,m=new Map());const key=type+H;if(m.has(key))return m.get(key);
+ const b=c.createBuffer(1,N,c.sampleRate),d=b.getChannelData(0);let peak=0;
+ for(let k=1;k<=H;k++){
+  const a=type==='sine'?(k===1?1:0):type==='triangle'?(k%2?((k-1)/2%2?-1:1)/(k*k):0):type==='square'?(k%2?1/k:0):(k%2?1:-1)/k;
+  if(a)for(let i=0;i<N;i++)d[i]+=a*Math.sin(2*Math.PI*k*i/N);
+ }
+ for(let i=0;i<N;i++)peak=Math.max(peak,Math.abs(d[i]));for(let i=0;i<N;i++)d[i]/=peak||1;
+ m.set(key,b);return b;
+}
+function tableOsc(c){
+ const s=c.createBufferSource(),base=c.sampleRate/2048;let top=0;s.loop=true;
+ const r=v=>{top=Math.max(top,v);return v/base;},p=s.playbackRate;
+ const frequency={set value(v){p.value=r(v);},get value(){return p.value*base;},
+  setValueAtTime(v,t){p.setValueAtTime(r(v),t);return this;},linearRampToValueAtTime(v,t){p.linearRampToValueAtTime(r(v),t);return this;},
+  exponentialRampToValueAtTime(v,t){p.exponentialRampToValueAtTime(r(v),t);return this;}};
+ return {type:'sine',frequency,detune:s.detune,connect:n=>s.connect(n),
+  start(t){s.buffer=waveTable(c,this.type,(top||440)*2**(Math.max(0,s.detune.value)/1200));s.start(t);},stop:t=>s.stop(t)};
+}
+const osc=c=>isOffline(c)?tableOsc(c):c.createOscillator();
+function compress(l,r,sr,o){
+ const at=Math.exp(-1/(o.attack*sr)),rt=Math.exp(-1/(o.release*sr)),slope=1/o.ratio-1;let env=0;
+ for(let i=0;i<l.length;i++){
+  const over=20*Math.log10(Math.max(Math.abs(l[i]),Math.abs(r[i]),1e-9))-o.threshold;
+  const red=over<=0?0:over<o.knee?-slope*over*over/(2*o.knee):-slope*(over-o.knee/2);
+  env=red>env?at*env+(1-at)*red:rt*env+(1-rt)*red;const g=Math.pow(10,-env/20);l[i]*=g;r[i]*=g;
+ }
+}
 function polish(buf){
  const sr=buf.sampleRate,n=buf.length,L=Float32Array.from(buf.getChannelData(0)),R=Float32Array.from(buf.numberOfChannels>1?buf.getChannelData(1):buf.getChannelData(0));
  const quiet=Math.pow(10,-50/20),ceil=Math.pow(10,-1/20);let first=-1,last=-1;
  for(let i=0;i<n;i++)if(Math.abs(L[i])>quiet||Math.abs(R[i])>quiet){if(first<0)first=i;last=i;}
+ compress(L,R,sr,EXPORT_COMP);
  if(first<0)return [L,R,n];
  const from=Math.max(0,first-Math.round(sr*.05)),to=Math.min(n,last+1+sr),len=to-from,l=L.subarray(from,to),r=R.subarray(from,to);
  let peak=0,sum=0;for(let i=0;i<len;i++){peak=Math.max(peak,Math.abs(l[i]),Math.abs(r[i]));sum+=l[i]*l[i]+r[i]*r[i];}
